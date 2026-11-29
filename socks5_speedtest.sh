@@ -126,3 +126,103 @@ def handshake():
         s.sendall(b'\x05\x02\x00\x02' if user else b'\x05\x01\x00')
         v,m=recv(s,2)
         if v!=5: raise ValueError('非 SOCKS5 响应')
+        if m==2 and user:
+            u,p=user.encode(),pw.encode(); s.sendall(bytes([1,len(u)])+u+bytes([len(p)])+p)
+            if recv(s,2)!=b'\x01\x00': raise ValueError('认证失败')
+        elif m!=0: raise ValueError(f'认证方式不支持: {m}')
+
+print(f'\n代理地址: {addr}:{port}',flush=True)
+print('\n--- 测试机到代理 ---',flush=True)
+r=subprocess.run(['ping','-n','-c','4','-W','2',host],capture_output=True,text=True)
+print('ICMP: '+ ' | '.join(x for x in r.stdout.splitlines() if 'packet loss' in x or 'min/avg' in x) if r.stdout else 'ICMP 无响应或不可用')
+measure('TCP 连接',tcp); measure('SOCKS5 握手/认证（含 TCP）',handshake)
+
+print('\n--- 网站访问延迟（每站 2 次，站点间并行） ---',flush=True)
+urls=[('Google-204','https://www.google.com/generate_204',{204}),('Cloudflare','https://www.cloudflare.com/cdn-cgi/trace',{200}),('Cloudflare-Speed','https://speed.cloudflare.com/',{200}),('Google-HTTP','http://www.google.com/generate_204',{204}),('IPify','https://api.ipify.org',{200}),('GitHub','https://github.com/',{200}),('YouTube','https://www.youtube.com/generate_204',{204})]
+def website(item):
+    name,url,expected=item
+    rows=[]
+    for _ in range(2):
+        d,errors=probe(url,expected=expected)
+        if d: rows.append(f'HTTP {d["code"]} '+('正常' if d['code'] in expected else '非预期')+f' | {d["engine"]} | TCP {ms(d["tcp"])} | TLS完成 {ms(d["tls"])} | 首字节 {ms(d["ttfb"])} | 总计 {ms(d["total"])}')
+        else: rows.append('失败')
+        rows.extend('  回退/错误: '+e for e in errors)
+    return name,rows
+with cf.ThreadPoolExecutor(max_workers=3) as ex:
+    for name,rows in ex.map(website,urls):
+        print(name+':',flush=True)
+        for row in rows: print('  '+row,flush=True)
+
+print('\n--- 出口 IP ---',flush=True)
+exit_ip=''; country=''; city=''
+for name,url in [('IPify','https://api.ipify.org'),('Cloudflare','https://www.cloudflare.com/cdn-cgi/trace'),('IPinfo','https://ipinfo.io/json'),('IPapi','https://ipapi.co/json/')]:
+    d,errs=probe(url,body=True)
+    try:
+        if not d or d['code']!=200: raise ValueError('无有效 HTTP 200')
+        body=d['body']; obj=json.loads(body) if body.lstrip().startswith('{') else {}
+        ip=obj.get('ip') or (re.search(r'^ip=(.+)$',body,re.M).group(1) if name=='Cloudflare' else body.strip())
+        ip=str(ipaddress.ip_address(ip.strip())); print(f'{name}: {ip} ({d["engine"]})')
+        if not exit_ip: exit_ip=ip
+        if ip==exit_ip:
+            country=country or obj.get('country_code') or obj.get('country',''); city=city or obj.get('city','')
+    except Exception as e: print(f'{name}: {clean(e)}; '+ '; '.join(errs))
+    if exit_ip and country: break
+
+# Isolate speedtest's socket monkeypatch in a subprocess, so other tests cannot inherit it.
+print('\n--- Speedtest.net ---',flush=True)
+helper=r'''
+import sys,json,socket,socks
+p=json.load(sys.stdin); h,port,u,pw,cc,city=p
+socks.set_default_proxy(socks.SOCKS5,h,port,rdns=True,username=u or None,password=pw or None)
+socket.socket=socks.socksocket
+def connect(address,timeout=socket._GLOBAL_DEFAULT_TIMEOUT,source_address=None):
+    return socks.create_connection(address,timeout=None if timeout is socket._GLOBAL_DEFAULT_TIMEOUT else timeout,source_address=source_address,proxy_type=socks.SOCKS5,proxy_addr=h,proxy_port=port,proxy_rdns=True,proxy_username=u or None,proxy_password=pw or None)
+socket.create_connection=connect
+import speedtest
+s=speedtest.Speedtest(secure=True,timeout=20)
+client=s.config.get('client',{}); cc=cc or client.get('country','')
+all_servers=[v for group in s.get_servers().values() for v in group]
+same=[v for v in all_servers if v.get('cc','').casefold()==cc.casefold()]
+local=[v for v in same if city and v.get('name','').split(',')[0].strip().casefold()==city.casefold()]
+last=None
+for label,items in [('同城',local),('同国',same),('自动',all_servers)]:
+    if not items: continue
+    try:
+        best=s.get_best_server(sorted(items,key=lambda v:float(v.get('d',0)))[:10]); break
+    except Exception as e: last=e
+else: raise RuntimeError(str(last or '无测速服务器'))
+print(json.dumps({'client':client,'selection':label,'server':best,'ping':s.results.ping,'download':s.download()/1e6,'upload':s.upload(pre_allocate=False)/1e6}))
+'''
+try:
+    r=subprocess.run([sys.executable,'-c',helper],input=json.dumps([host,port,user,pw,country,city]),capture_output=True,text=True,timeout=300)
+    if r.returncode: raise RuntimeError(clean(r.stderr[-1800:]))
+    d=json.loads(r.stdout); b=d['server']; cl=d['client']
+    print(f'出口: {cl.get("ip")} / {cl.get("country")} | 节点: {b.get("sponsor")} / {b.get("name")} / {b.get("country")} ({d["selection"]})')
+    print(f'Ping {d["ping"]:.2f} ms | 下载 {d["download"]:.2f} Mbps | 上传 {d["upload"]:.2f} Mbps')
+    if not exit_ip:
+        try: exit_ip=str(ipaddress.ip_address(cl.get('ip','')))
+        except ValueError: pass
+except Exception as e: print('Speedtest 失败: '+clean(e))
+
+print('\n--- 额外单连接 HTTP 测速（各项串行） ---',flush=True)
+size=10_000_000; upsize=5_000_000
+payload=os.path.join(work,'payload.bin')
+with open(payload,'wb') as f: f.write(os.urandom(upsize))
+def throughput(name,url,expected,upload=None):
+    for mode in ('socks5h','socks5'):
+        try:
+            d=curl_probe(url,mode,limit=75,upload=upload)
+            n=d['up'] if upload else d['down']
+            if d['rc']==0 and 200<=d['code']<300 and n==expected and d['total']>0:
+                print(f'{name}: {n*8/d["total"]/1e6:.2f} Mbps | {n/1e6:.2f} MB | {d["total"]:.2f}s | {mode}',flush=True); return
+            print(f'{name} {mode}: 失败/未完成 (HTTP {d["code"]}, curl {d["rc"]}, {n:.0f}/{expected} bytes) {d["error"]}',flush=True)
+        except Exception as e: print(f'{name} {mode}: {clean(e)}',flush=True)
+throughput('Cloudflare 下载',f'https://speed.cloudflare.com/__down?bytes={size}',size)
+throughput('Cloudflare 上传','https://speed.cloudflare.com/__up',upsize,payload)
+throughput('OVH 法国下载','https://proof.ovh.net/files/10Mb.dat',10485760)
+throughput('LibreSpeed NYC 下载','https://nyc.speedtest.clouvider.net/backend/garbage.php?ckSize=10',10485760)
+throughput('LibreSpeed NYC 上传','https://nyc.speedtest.clouvider.net/backend/empty.php',upsize,payload)
+print(f'\n================ 最终出口 IP: {exit_ip or "未确认"} ================')
+print('注：本地 DNS 回退仅改变域名解析位置，连接仍走 SOCKS5；单连接速率包含建连开销。')
+PY
+"$py" -u "$work/test.py"
